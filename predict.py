@@ -6,7 +6,7 @@ import torch.nn as nn
 import numpy as np
 import pickle
 from torch.utils.data import DataLoader
-from sklearn.metrics import roc_auc_score, precision_recall_curve, auc, confusion_matrix, matthews_corrcoef
+from sklearn.metrics import roc_auc_score, precision_recall_curve, auc, confusion_matrix, matthews_corrcoef, roc_curve
 
 from model import ProteinLipidBinder
 from dataset import CustomDatasetByProtein, collate_fn
@@ -57,11 +57,50 @@ def predict(model, loader, device, threshold=0.5):
 
     return all_preds, all_labels, metrics
 
+def select_threshold_for_specificity(labels, predictions, target_specificity=0.9):
+    """Select the lowest threshold that maximizes recall while meeting target specificity."""
+    labels = np.asarray(labels).astype(int)
+    predictions = np.asarray(predictions)
+
+    if not 0.0 <= target_specificity <= 1.0:
+        raise ValueError("target_specificity must be between 0 and 1")
+    if np.unique(labels).size != 2:
+        raise ValueError("Validation labels must contain both positive and negative residues")
+
+    false_positive_rates, true_positive_rates, thresholds = roc_curve(
+        labels,
+        predictions,
+        drop_intermediate=False,
+    )
+    specificities = 1.0 - false_positive_rates
+    eligible_indices = np.flatnonzero(specificities >= target_specificity)
+
+    if eligible_indices.size == 0:
+        raise ValueError("No validation threshold meets the target specificity")
+
+    best_recall = true_positive_rates[eligible_indices].max()
+    best_recall_indices = eligible_indices[true_positive_rates[eligible_indices] == best_recall]
+    best_index = best_recall_indices[np.argmin(specificities[best_recall_indices])]
+
+    return (
+        float(thresholds[best_index]),
+        float(specificities[best_index]),
+        float(true_positive_rates[best_index]),
+    )
+
 if __name__ == "__main__":
-    # Load test dataset
+    target_specificity = 0.9
+
+    # Load validation and test datasets
     with open("dataset.pkl", "rb") as f:
         data = pickle.load(f)
 
+    val_proteins = (
+        data["my_disordered_valid_pos_dataset"] +
+        data["my_disordered_valid_neg_dataset"] +
+        data["my_structural_valid_pos_dataset"] +
+        data["my_structural_valid_neg_dataset"]
+    )
     test_proteins = (
         data["my_disordered_test_pos_dataset"] +
         data["my_disordered_test_neg_dataset"] +
@@ -69,6 +108,8 @@ if __name__ == "__main__":
         data["my_structural_test_neg_dataset"]
     )
 
+    val_dataset = CustomDatasetByProtein(val_proteins, feature_enum=["prottrans", "pssm", "hhm", "ss", "rsa"])
+    val_loader = DataLoader(val_dataset, batch_size=4, shuffle=False, collate_fn=collate_fn)
     test_dataset = CustomDatasetByProtein(test_proteins, feature_enum=["prottrans", "pssm", "hhm", "ss", "rsa"])
     test_loader = DataLoader(test_dataset, batch_size=4, shuffle=False, collate_fn=collate_fn)
 
@@ -77,11 +118,21 @@ if __name__ == "__main__":
     model = ProteinLipidBinder(hidden_dim=512, num_heads=8, num_layers=6, dropout=0.2).to(device)
     model.load_state_dict(torch.load('best_model.pth', map_location=device))
 
-    # Predict
-    predictions, labels, metrics = predict(model, test_loader, device, threshold=0.5)
+    # Select a threshold on validation residues, then apply it to the test set.
+    val_predictions, val_labels, _ = predict(model, val_loader, device)
+    threshold, val_specificity, val_recall = select_threshold_for_specificity(
+        val_labels,
+        val_predictions,
+        target_specificity=target_specificity,
+    )
+    print(f"Validation-selected threshold: {threshold:.6f}")
+    print(f"Validation specificity at threshold: {val_specificity:.4f}")
+    print(f"Validation recall at threshold: {val_recall:.4f}")
+
+    predictions, labels, metrics = predict(model, test_loader, device, threshold=threshold)
 
     # Print results
-    print("Test Set Performance:")
+    print(f"Test Set Performance (validation-selected threshold={threshold:.6f}):")
     print(f"  AUROC: {metrics['auroc']:.4f}")
     print(f"  AUPRC: {metrics['auprc']:.4f}")
     print(f"  Accuracy: {metrics['accuracy']:.4f}")
